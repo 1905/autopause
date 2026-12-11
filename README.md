@@ -14,19 +14,19 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/hero-showcase.png" alt="Autopause popover showing Listening, Muted for Wispr Flow, and Restoring states" width="100%" />
+  <img src="docs/screenshots/hero-showcase.png" alt="Autopause popover showing Listening, Muted for ChatGPT, and Restoring states" width="100%" />
 </p>
 
 ## Why Autopause
 
-Dictating on Bluetooth headphones (such as Sony WH-1000XM4/XM5 or AirPods) switches the headset from stereo A2DP to hands-free HFP, turning background music tinny and distracting. Autopause watches macOS CoreAudio process state **without opening the microphone**, smoothly fades or pauses your audio while you dictate, and restores it cleanly after a configurable delay once your headphones switch back to stereo.
+Using a microphone button in ChatGPT, a browser, or macOS Dictation on Bluetooth headphones (such as Sony WH-1000XM4/XM5 or AirPods) switches the headset from stereo A2DP to hands-free HFP, turning background music tinny and distracting. Autopause watches macOS CoreAudio process state **without opening the microphone**, smoothly fades or pauses your audio while the mic is active, and restores it cleanly after a configurable delay once your headphones switch back to stereo.
 
 - **Zero microphone permission** — monitors CoreAudio process input flags (`kAudioHardwarePropertyProcessObjectList` / `kAudioProcessPropertyIsRunningInput`) passively. Because no input stream is ever opened, monitoring never triggers Bluetooth HFP downgrade.
 - **Two modes**:
   - **Mute** (default) — smoothly fades your Mac's output volume to silence and fades back to your original level. Works with every audio source (browsers, Spotify, Apple Music, games, podcasts). Uses a curved perceptual fade (`0–1500 ms`, `0` = instant), handles Bluetooth A2DP ↔ HFP profile transitions without losing your original volume, preserves stereo L/R balance, and falls back to hardware mute on fixed-volume devices.
   - **Pause** — pauses Apple Music and Spotify via Apple Events (without launching closed apps) plus a `MediaRemote.framework` fallback for browser / Now Playing sessions, and resumes only what Autopause itself paused.
-- **Bluetooth-friendly restore delay** — waits `0–5.0 s` (default `2.0 s`) after the microphone closes before fading audio back in, so Bluetooth headphones finish returning to high-quality A2DP first. Speaking again during the delay stays muted without re-triggering.
-- **Per-app trigger filter** — trigger on **Any app** or restrict to **Only selected** apps (for example, Wispr Flow, Apple Dictation, or Doubao IME) so meetings like Zoom never mute everyone's voice.
+- **Bluetooth-friendly restore delay** — waits `0–5.0 s` (default `2.0 s`) after the microphone closes before fading audio back in, so Bluetooth headphones finish returning to high-quality A2DP first. Using the mic again during the delay stays muted without re-triggering.
+- **Per-app trigger filter** — trigger on **Any app** or restrict to **Only selected** apps (for example, ChatGPT, Google Chrome, or Apple Dictation) so meetings like Zoom never mute everyone's voice.
 - **Menu-bar native** — runs as a lightweight `LSUIElement` accessory app (no Dock icon, no Cmd+Tab clutter). Left-click the mic icon for the popover; right-click for quick toggle, mode switch, Launch at Login, and Quit.
 
 ---
@@ -35,10 +35,10 @@ Dictating on Bluetooth headphones (such as Sony WH-1000XM4/XM5 or AirPods) switc
 
 ### Per-App Filter
 
-Dictate once and your dictation app appears automatically in **Only selected**. Apps currently using the microphone show an amber indicator dot — unselected apps (like Zoom below) leave your audio untouched.
+Use the mic once in any app and it appears automatically in **Only selected**. Apps currently using the microphone show an amber indicator dot — unselected apps (like Zoom below) leave your audio untouched.
 
 <p align="center">
-  <img src="docs/screenshots/popover-selected-dark.png" alt="Autopause per-app trigger filter with Wispr Flow, Apple Dictation, Doubao IME selected and Zoom live but unselected" width="320" />
+  <img src="docs/screenshots/popover-selected-dark.png" alt="Autopause per-app trigger filter with ChatGPT, Apple Dictation, and Google Chrome selected and Zoom live but unselected" width="320" />
 </p>
 
 ### Light Appearance
@@ -64,7 +64,7 @@ Follows macOS Light and Dark appearance automatically.
   <img src="docs/screenshots/dmg-installer.png" alt="Autopause macOS DMG installer window" width="600" />
 </p>
 
-> **Tip for Bluetooth headphones:** Start in **Mute** mode with a **200–300 ms** fade (or **0 ms / Instant** if you want degraded audio cut immediately) and a **2.0 s** restore delay. Switch **Trigger** to **Only selected** after dictating once so calls in Zoom or Meet aren't muted.
+> **Tip for Bluetooth headphones:** Start in **Mute** mode with a **200–300 ms** fade (or **0 ms / Instant** if you want degraded audio cut immediately) and a **2.0 s** restore delay. Switch **Trigger** to **Only selected** after using your mic once so calls in Zoom or Meet aren't muted.
 
 ### Build from Source
 

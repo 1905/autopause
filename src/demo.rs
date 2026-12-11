@@ -18,9 +18,9 @@ Usage: autopause [--demo <scene>] [--appearance <light|dark>] [--screenshot <pat
   --appearance <mode>   Use the light or dark appearance in the demo, not the system one.
   --screenshot <path>   Render the demo popover via Metal to a PNG and exit (requires --features screenshot).";
 
-const WISPR_FLOW: (&str, &str) = ("com.electron.wispr-flow", "Wispr Flow");
+const CHATGPT: (&str, &str) = ("com.openai.chat", "ChatGPT");
 const APPLE_DICTATION: (&str, &str) = ("com.apple.inputmethod.ironwood", "Apple Dictation");
-const DOUBAO_IME: (&str, &str) = ("com.bytedance.inputmethod.doubaoime", "Doubao IME");
+const CHROME: (&str, &str) = ("com.google.Chrome", "Google Chrome");
 const ZOOM: (&str, &str) = ("us.zoom.xos", "Zoom");
 
 /// The volume the sample headphones play at before a microphone turns on.
@@ -132,7 +132,7 @@ impl DemoScene {
     }
 
     pub fn snapshot(self) -> UiSnapshot {
-        let dictation_apps: BTreeSet<String> = [WISPR_FLOW, APPLE_DICTATION, DOUBAO_IME]
+        let dictation_apps: BTreeSet<String> = [CHATGPT, APPLE_DICTATION, CHROME]
             .iter()
             .map(|(bundle_id, _)| bundle_id.to_string())
             .collect();
@@ -146,7 +146,7 @@ impl DemoScene {
             app_filter: AppFilterMode::AnyApp,
             selected_bundle_ids: dictation_apps,
             // Oldest first, as the service records them.
-            known_apps: [ZOOM, DOUBAO_IME, APPLE_DICTATION, WISPR_FLOW]
+            known_apps: [ZOOM, CHROME, APPLE_DICTATION, CHATGPT]
                 .iter()
                 .map(|(bundle_id, name)| KnownApp {
                     bundle_id: bundle_id.to_string(),
@@ -166,15 +166,15 @@ impl DemoScene {
             Self::Listening => {}
             Self::Ducking => {
                 snapshot.phase = Phase::Ducking {
-                    app_name: WISPR_FLOW.1.to_string(),
+                    app_name: CHATGPT.1.to_string(),
                 };
-                snapshot.active_mic_apps = vec![mic_activity(WISPR_FLOW, 4127)];
+                snapshot.active_mic_apps = vec![mic_activity(CHATGPT, 4127)];
                 snapshot.output_volume_pct = Some(0);
                 snapshot.held_volume_pct = Some(SAMPLE_VOLUME_PCT);
             }
             Self::Restoring => {
                 snapshot.phase = Phase::Restoring {
-                    app_name: WISPR_FLOW.1.to_string(),
+                    app_name: CHATGPT.1.to_string(),
                     remaining_ms: 1400,
                 };
                 snapshot.output_volume_pct = Some(0);
