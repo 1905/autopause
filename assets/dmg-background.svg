@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 420" width="660" height="420">
+  <title>Autopause installer background</title>
+  <!-- Finder icon centers: Autopause.app (175, 220), Applications (485, 220) -->
+  <defs>
+    <!-- Mid-tone plate: Finder's black (light mode) and white (dark mode) icon labels both keep about 4.5:1 at y 285-320 -->
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8F9D9B"/>
+      <stop offset="0.62" stop-color="#6C7A78"/>
+      <stop offset="1" stop-color="#5F6C6A"/>
+    </linearGradient>
+    <radialGradient id="lift" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="660" height="420" fill="url(#plate)"/>
+  <rect width="660" height="1" fill="#FFFFFF" opacity="0.28"/>
+  <rect y="419" width="660" height="1" fill="#000000" opacity="0.22"/>
+
+  <!-- legend, engraved: ink with a light edge below -->
+  <g font-family="'DIN Alternate', 'DIN Condensed', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-weight="700" text-anchor="middle">
+    <text x="330" y="65" font-size="30" letter-spacing="0.6" fill="#FFFFFF" opacity="0.30">Autopause</text>
+    <text x="330" y="64" font-size="30" letter-spacing="0.6" fill="#141B1D">Autopause</text>
+    <text x="330" y="89.8" font-size="13" letter-spacing="0.3" fill="#FFFFFF" opacity="0.26">Drag to Applications to install</text>
+    <text x="330" y="89" font-size="13" letter-spacing="0.3" fill="#1B2426">Drag to Applications to install</text>
+  </g>
+
+  <!-- soft lift behind both icons -->
+  <circle cx="175" cy="220" r="104" fill="url(#lift)"/>
+  <circle cx="485" cy="220" r="104" fill="url(#lift)"/>
+
+  <!-- direction cue -->
+  <g>
+    <rect x="264" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.14"/>
+    <rect x="275" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.17"/>
+    <rect x="286" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.22"/>
+    <rect x="297" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.28"/>
+    <rect x="308" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.36"/>
+    <rect x="319" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.44"/>
+    <rect x="330" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.52"/>
+    <rect x="341" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.61"/>
+    <rect x="352" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.71"/>
+    <rect x="363" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.81"/>
+    <rect x="374" y="212" width="5" height="16" rx="1.5" fill="#FFFFFF" opacity="0.92"/>
+    <path d="M385 211 L394 220 L385 229" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.95"/>
+  </g>
+</svg>
