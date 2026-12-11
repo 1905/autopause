@@ -60,6 +60,10 @@ Follows macOS Light and Dark appearance automatically.
 3. Launch **Autopause** from `/Applications`. A microphone icon appears in the macOS menu bar.
 4. *(Optional)* Enable **Launch at login** from the popover footer or right-click menu.
 
+<p align="center">
+  <img src="docs/screenshots/dmg-installer.png" alt="Autopause macOS DMG installer window" width="600" />
+</p>
+
 > **Tip for Bluetooth headphones:** Start in **Mute** mode with a **200–300 ms** fade (or **0 ms / Instant** if you want degraded audio cut immediately) and a **2.0 s** restore delay. Switch **Trigger** to **Only selected** after dictating once so calls in Zoom or Meet aren't muted.
 
 ### Build from Source
