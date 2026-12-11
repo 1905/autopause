@@ -14,7 +14,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/hero-showcase.png" alt="Autopause popover showing Listening, Muted for ChatGPT, and Restoring states" width="100%" />
+  <img src="docs/screenshots/hero-showcase.png" alt="Autopause popover showing Listening, Muted for mic, and Restoring states" width="100%" />
 </p>
 
 ## Why Autopause
@@ -27,6 +27,7 @@ Using a microphone button in ChatGPT, a browser, or macOS Dictation on Bluetooth
   - **Pause** — pauses Apple Music and Spotify via Apple Events (without launching closed apps) plus a `MediaRemote.framework` fallback for browser / Now Playing sessions, and resumes only what Autopause itself paused.
 - **Bluetooth-friendly restore delay** — waits `0–5.0 s` (default `2.0 s`) after the microphone closes before fading audio back in, so Bluetooth headphones finish returning to high-quality A2DP first. Using the mic again during the delay stays muted without re-triggering.
 - **Per-app trigger filter** — trigger on **Any app** or restrict to **Only selected** apps (for example, ChatGPT, Google Chrome, or Apple Dictation) so meetings like Zoom never mute everyone's voice.
+- **Clear live status** — shows the exact triggering app when identified (e.g. `Muted for ChatGPT`), or `Muted for mic` / `Paused for mic` when triggered from an unidentified source.
 - **Menu-bar native** — runs as a lightweight `LSUIElement` accessory app (no Dock icon, no Cmd+Tab clutter). Left-click the mic icon for the popover; right-click for quick toggle, mode switch, Launch at Login, and Quit.
 
 ---
@@ -46,7 +47,7 @@ Use the mic once in any app and it appears automatically in **Only selected**. A
 Follows macOS Light and Dark appearance automatically.
 
 <p align="center">
-  <img src="docs/screenshots/light-showcase.png" alt="Autopause Light appearance in Listening and Muted states" width="680" />
+  <img src="docs/screenshots/light-showcase.png" alt="Autopause Light appearance in Listening and Muted for mic states" width="680" />
 </p>
 
 ---

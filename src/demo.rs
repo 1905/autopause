@@ -165,16 +165,17 @@ impl DemoScene {
         match self {
             Self::Listening => {}
             Self::Ducking => {
+                // Generic mic state: when the exact triggering app is known at runtime
+                // it displays "Muted for <App>", otherwise "Muted for mic".
                 snapshot.phase = Phase::Ducking {
-                    app_name: CHATGPT.1.to_string(),
+                    app_name: String::new(),
                 };
-                snapshot.active_mic_apps = vec![mic_activity(CHATGPT, 4127)];
                 snapshot.output_volume_pct = Some(0);
                 snapshot.held_volume_pct = Some(SAMPLE_VOLUME_PCT);
             }
             Self::Restoring => {
                 snapshot.phase = Phase::Restoring {
-                    app_name: CHATGPT.1.to_string(),
+                    app_name: String::new(),
                     remaining_ms: 1400,
                 };
                 snapshot.output_volume_pct = Some(0);

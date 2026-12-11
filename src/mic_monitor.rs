@@ -291,15 +291,11 @@ fn query_running_input_devices() -> Vec<MicActivity> {
         )
         .unwrap_or(0);
         if running != 0 {
-            let name = get_object_cfstring(
-                device_id,
-                kAudioObjectPropertyName,
-                kAudioObjectPropertyScopeGlobal,
-            )
-            .unwrap_or_else(|| "Microphone".to_string());
+            // Device-level fallback cannot identify which application opened the microphone,
+            // so leave `display_name` empty ("Muted for mic" / "Paused for mic").
             active.push(MicActivity {
                 bundle_id: format!("device:{device_id}"),
-                display_name: name,
+                display_name: String::new(),
                 pid: 0,
             });
         }
@@ -476,6 +472,7 @@ fn friendly_name_from_identity(bundle_id: &str, proc_path: Option<&str>) -> Stri
         return "Doubao IME".to_string();
     }
 
+    // Prefer the enclosing `.app` bundle name from the executable path when available.
     if let Some(path) = proc_path {
         for component in Path::new(path).components() {
             if let Some(s) = component.as_os_str().to_str() {
@@ -486,18 +483,25 @@ fn friendly_name_from_identity(bundle_id: &str, proc_path: Option<&str>) -> Stri
                 }
             }
         }
-        if let Some(exe) = Path::new(path).file_name().and_then(|s| s.to_str()) {
-            if !exe.is_empty() {
-                return exe.to_string();
-            }
-        }
+    }
+
+    // If we don't have a real enclosing `.app` bundle or recognized app identity
+    // (e.g. anonymous daemon / `pid:*` / `process:*` / generic system helper),
+    // leave empty so the UI displays "Muted for mic" instead of guessing.
+    if bundle_id.is_empty()
+        || bundle_id.starts_with("pid:")
+        || bundle_id.starts_with("process:")
+        || bundle_id.starts_with("device:")
+        || bundle_id.starts_with("com.apple.audio.")
+    {
+        return String::new();
     }
 
     bundle_id
         .rsplit('.')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or(bundle_id)
+        .unwrap_or("")
         .to_string()
 }
 
@@ -524,19 +528,17 @@ mod tests {
     fn resolves_app_bundle_display_name() {
         assert_eq!(
             friendly_name_from_identity(
-                "com.electron.wispr-flow",
-                Some("/Applications/Wispr Flow.app/Contents/MacOS/Wispr Flow")
+                "com.openai.chat",
+                Some("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT")
             ),
-            "Wispr Flow"
+            "ChatGPT"
         );
         assert_eq!(
             friendly_name_from_identity("com.apple.SpeechRecognitionCore.speechrecognitiond", None),
             "Apple Dictation"
         );
-        assert_eq!(
-            friendly_name_from_identity("com.bytedance.inputmethod.doubaoime", None),
-            "Doubao IME"
-        );
+        assert_eq!(friendly_name_from_identity("process:sox", Some("/opt/homebrew/bin/sox")), "");
+        assert_eq!(friendly_name_from_identity("device:42", None), "");
     }
 
     #[test]

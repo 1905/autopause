@@ -240,7 +240,7 @@ fn status_title(snapshot: &UiSnapshot) -> String {
     match &snapshot.phase {
         Phase::Disabled => "Off".to_string(),
         Phase::Listening => "Listening".to_string(),
-        Phase::Ducking { app_name } if app_name.is_empty() => action.to_string(),
+        Phase::Ducking { app_name } if app_name.is_empty() => format!("{action} for mic"),
         Phase::Ducking { app_name } => format!("{action} for {app_name}"),
         Phase::Restoring { remaining_ms, .. } => {
             format!("Restoring in {:.1} s", (*remaining_ms as f32) / 1000.0)
@@ -1083,17 +1083,20 @@ mod tests {
         let mut snap = snapshot();
         assert_eq!(status_title(&snap), "Listening");
 
-        snap.phase = ducking("Wispr Flow");
-        assert_eq!(status_title(&snap), "Muted for Wispr Flow");
+        snap.phase = ducking("");
+        assert_eq!(status_title(&snap), "Muted for mic");
+
+        snap.phase = ducking("ChatGPT");
+        assert_eq!(status_title(&snap), "Muted for ChatGPT");
 
         snap.mode = ActionMode::Pause;
-        assert_eq!(status_title(&snap), "Paused for Wispr Flow");
+        assert_eq!(status_title(&snap), "Paused for ChatGPT");
 
         snap.phase = ducking("");
-        assert_eq!(status_title(&snap), "Paused");
+        assert_eq!(status_title(&snap), "Paused for mic");
 
         snap.phase = Phase::Restoring {
-            app_name: "Wispr Flow".to_string(),
+            app_name: "ChatGPT".to_string(),
             remaining_ms: 1400,
         };
         assert_eq!(status_title(&snap), "Restoring in 1.4 s");

@@ -144,10 +144,20 @@ impl AutopauseStatusTarget {
         let snapshot = self.ivars().last_snapshot.borrow().clone();
         let menu = NSMenu::new(mtm);
 
+        let action_verb = match snapshot.as_ref().map(|s| s.mode).unwrap_or(ActionMode::Mute) {
+            ActionMode::Mute => "Muted",
+            ActionMode::Pause => "Paused",
+        };
         let status_label = match snapshot.as_ref().map(|s| &s.phase) {
             Some(Phase::Disabled) => "Autopause: Off".to_string(),
             Some(Phase::Listening) => "Autopause: Listening".to_string(),
-            Some(Phase::Ducking { app_name }) => format!("Ducking: {app_name}"),
+            Some(Phase::Ducking { app_name }) if app_name.is_empty() => {
+                format!("{action_verb} for mic")
+            }
+            Some(Phase::Ducking { app_name }) => format!("{action_verb} for {app_name}"),
+            Some(Phase::Restoring { app_name, .. }) if app_name.is_empty() => {
+                "Restoring…".to_string()
+            }
             Some(Phase::Restoring { app_name, .. }) => format!("Restoring ({app_name})…"),
             None => "Autopause".to_string(),
         };
@@ -279,16 +289,27 @@ impl StatusBarIcon {
         *self.target.ivars().last_snapshot.borrow_mut() = Some(snapshot.clone());
         if let Some(button) = self.status_item.button(mtm) {
             apply_button_icon(&button, &snapshot.phase);
+            let action_verb = match snapshot.mode {
+                ActionMode::Mute => "Muted",
+                ActionMode::Pause => "Paused",
+            };
             let tooltip = match &snapshot.phase {
                 Phase::Disabled => "Autopause — Off".to_string(),
                 Phase::Listening => "Autopause — Listening".to_string(),
-                Phase::Ducking { app_name } => format!("Autopause — Ducking ({app_name})"),
+                Phase::Ducking { app_name } if app_name.is_empty() => {
+                    format!("Autopause — {action_verb} for mic")
+                }
+                Phase::Ducking { app_name } => format!("Autopause — {action_verb} for {app_name}"),
                 Phase::Restoring {
                     app_name,
                     remaining_ms,
                 } => {
                     let secs = (*remaining_ms as f32) / 1000.0;
-                    format!("Autopause — Restoring in {secs:.1}s ({app_name})")
+                    if app_name.is_empty() {
+                        format!("Autopause — Restoring in {secs:.1}s")
+                    } else {
+                        format!("Autopause — Restoring in {secs:.1}s ({app_name})")
+                    }
                 }
             };
             button.setToolTip(Some(&NSString::from_str(&tooltip)));
