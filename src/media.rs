@@ -21,10 +21,21 @@ const MR_COMMAND_PAUSE: u32 = 1;
 
 const OSASCRIPT_TIMEOUT: Duration = Duration::from_millis(1500);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayerState {
+    Playing,
+    Paused,
+    Stopped,
+    Unknown,
+}
+
 #[derive(Debug, Default, Clone)]
 struct PausedSession {
-    paused_music: bool,
-    paused_spotify: bool,
+    /// Running PIDs of Apple Music when Autopause paused it (ensures same instance on resume).
+    paused_music_pids: Option<Vec<i32>>,
+    /// Running PIDs of Spotify when Autopause paused it (ensures same instance on resume).
+    paused_spotify_pids: Option<Vec<i32>>,
+    /// Confirmed Now Playing PID (> 0) paused via MediaRemote.
     paused_now_playing_pid: Option<i32>,
 }
 
@@ -42,43 +53,43 @@ impl MediaController {
         }
     }
 
-    /// Pauses any currently playing media sources and remembers ONLY the ones we paused.
+    /// Pauses any currently playing media sources and remembers ONLY the exact instances we paused.
     pub fn pause_active(&self) {
         // Preserve previously paused targets if pause_active is invoked again before resume.
         let mut session = self.session.lock().clone();
 
         let music_pids = running_pids_for_bundle(BUNDLE_MUSIC);
-        if !session.paused_music
+        if session.paused_music_pids.is_none()
             && !music_pids.is_empty()
-            && apple_script_is_playing(BUNDLE_MUSIC)
+            && apple_script_player_state(BUNDLE_MUSIC) == PlayerState::Playing
             && apple_script_send(BUNDLE_MUSIC, "pause")
         {
-            session.paused_music = true;
+            session.paused_music_pids = Some(music_pids.clone());
         }
 
         let spotify_pids = running_pids_for_bundle(BUNDLE_SPOTIFY);
-        if !session.paused_spotify
+        if session.paused_spotify_pids.is_none()
             && !spotify_pids.is_empty()
-            && apple_script_is_playing(BUNDLE_SPOTIFY)
+            && apple_script_player_state(BUNDLE_SPOTIFY) == PlayerState::Playing
             && apple_script_send(BUNDLE_SPOTIFY, "pause")
         {
-            session.paused_spotify = true;
+            session.paused_spotify_pids = Some(spotify_pids.clone());
         }
 
         // MediaRemote fallback handles browsers & other Now Playing apps (or Music/Spotify
-        // if Apple Events Automation was denied).
+        // if Apple Events Automation was denied). Require confirmed active playback AND a valid
+        // positive PID so we never send blind global Play commands on resume.
         if session.paused_now_playing_pid.is_none() {
             if let Some(mr) = MediaRemote::get() {
-                if mr.is_now_playing_active() {
-                    let np_pid = mr.now_playing_pid();
-                    let handled_by_explicit_app =
-                        (session.paused_music && np_pid.is_some_and(|p| music_pids.contains(&p)))
-                            || (session.paused_spotify
-                                && np_pid.is_some_and(|p| spotify_pids.contains(&p)))
-                            || ((session.paused_music || session.paused_spotify)
-                                && np_pid.is_none());
-                    if !handled_by_explicit_app && mr.send_command(MR_COMMAND_PAUSE) {
-                        session.paused_now_playing_pid = Some(np_pid.unwrap_or(-1));
+                if mr.is_now_playing_active() == Some(true) {
+                    if let Some(np_pid) = mr.now_playing_pid() {
+                        let handled_by_explicit_app = (session.paused_music_pids.is_some()
+                            && music_pids.contains(&np_pid))
+                            || (session.paused_spotify_pids.is_some()
+                                && spotify_pids.contains(&np_pid));
+                        if !handled_by_explicit_app && mr.send_command(MR_COMMAND_PAUSE) {
+                            session.paused_now_playing_pid = Some(np_pid);
+                        }
                     }
                 }
             }
@@ -87,43 +98,47 @@ impl MediaController {
         *self.session.lock() = session;
     }
 
-    /// Resumes only the players that Autopause itself paused, unless the user already resumed them.
+    /// Resumes only the exact playback sessions that Autopause itself paused,
+    /// and only when they are confirmed still running and currently paused.
     pub fn resume_paused(&self) {
         let session = {
             let mut guard = self.session.lock();
             std::mem::take(&mut *guard)
         };
 
-        if session.paused_music
-            && !running_pids_for_bundle(BUNDLE_MUSIC).is_empty()
-            && !apple_script_is_playing(BUNDLE_MUSIC)
-        {
-            let _ = apple_script_send(BUNDLE_MUSIC, "play");
+        if let Some(ref paused_pids) = session.paused_music_pids {
+            let current_pids = running_pids_for_bundle(BUNDLE_MUSIC);
+            if should_resume_scriptable_app(
+                paused_pids,
+                &current_pids,
+                apple_script_player_state(BUNDLE_MUSIC),
+            ) {
+                let _ = apple_script_send(BUNDLE_MUSIC, "play");
+            }
         }
 
-        if session.paused_spotify
-            && !running_pids_for_bundle(BUNDLE_SPOTIFY).is_empty()
-            && !apple_script_is_playing(BUNDLE_SPOTIFY)
-        {
-            let _ = apple_script_send(BUNDLE_SPOTIFY, "play");
+        if let Some(ref paused_pids) = session.paused_spotify_pids {
+            let current_pids = running_pids_for_bundle(BUNDLE_SPOTIFY);
+            if should_resume_scriptable_app(
+                paused_pids,
+                &current_pids,
+                apple_script_player_state(BUNDLE_SPOTIFY),
+            ) {
+                let _ = apple_script_send(BUNDLE_SPOTIFY, "play");
+            }
         }
 
         if let Some(paused_pid) = session.paused_now_playing_pid {
             if let Some(mr) = MediaRemote::get() {
-                // Only resume if the user hasn't manually resumed playback mid-duck.
-                if !mr.is_now_playing_active() {
-                    let same_session = if paused_pid < 0 || mr.get_pid.is_none() {
-                        // PID lookup was unavailable when paused; only play if some client exists
-                        // or PID API is absent altogether.
-                        mr.get_pid.is_none() || mr.now_playing_pid().is_some()
-                    } else {
-                        // Require an exact PID match so closing a paused browser tab never sends
-                        // a global MR_COMMAND_PLAY (which would launch Apple Music).
-                        mr.now_playing_pid() == Some(paused_pid)
-                    };
-                    if same_session {
-                        let _ = mr.send_command(MR_COMMAND_PLAY);
-                    }
+                let current_pid = mr.now_playing_pid();
+                let is_playing = mr.is_now_playing_active();
+                if should_resume_media_remote(
+                    paused_pid,
+                    is_pid_running(paused_pid),
+                    current_pid,
+                    is_playing,
+                ) {
+                    let _ = mr.send_command(MR_COMMAND_PLAY);
                 }
             }
         }
@@ -182,11 +197,54 @@ fn run_osascript(script: &str, timeout: Duration) -> Option<String> {
     }
 }
 
-fn apple_script_is_playing(bundle_id: &str) -> bool {
+fn should_resume_scriptable_app(
+    paused_pids: &[i32],
+    current_pids: &[i32],
+    state: PlayerState,
+) -> bool {
+    state == PlayerState::Paused && paused_pids.iter().any(|pid| current_pids.contains(pid))
+}
+
+fn should_resume_media_remote(
+    paused_pid: i32,
+    pid_alive: bool,
+    current_now_playing_pid: Option<i32>,
+    is_now_playing_active: Option<bool>,
+) -> bool {
+    paused_pid > 0
+        && pid_alive
+        && current_now_playing_pid == Some(paused_pid)
+        && is_now_playing_active == Some(false)
+}
+
+fn is_pid_running(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let res = unsafe { libc::kill(pid, 0) };
+    if res == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn parse_player_state(raw: &str) -> PlayerState {
+    if raw.eq_ignore_ascii_case("playing") {
+        PlayerState::Playing
+    } else if raw.eq_ignore_ascii_case("paused") {
+        PlayerState::Paused
+    } else if raw.eq_ignore_ascii_case("stopped") {
+        PlayerState::Stopped
+    } else {
+        PlayerState::Unknown
+    }
+}
+
+fn apple_script_player_state(bundle_id: &str) -> PlayerState {
     let script = format!("tell application id \"{bundle_id}\" to get player state as string");
     run_osascript(&script, OSASCRIPT_TIMEOUT)
-        .map(|stdout| stdout.eq_ignore_ascii_case("playing"))
-        .unwrap_or(false)
+        .map(|stdout| parse_player_state(&stdout))
+        .unwrap_or(PlayerState::Unknown)
 }
 
 fn apple_script_send(bundle_id: &str, command: &str) -> bool {
@@ -245,7 +303,7 @@ impl MediaRemote {
         })
     }
 
-    fn is_now_playing_active(&self) -> bool {
+    fn is_now_playing_active(&self) -> Option<bool> {
         let (tx, rx) = mpsc::channel::<bool>();
         let tx = Arc::new(Mutex::new(Some(tx)));
         let block = RcBlock::new(move |is_playing: u8| {
@@ -258,7 +316,7 @@ impl MediaRemote {
         unsafe {
             (self.get_is_playing)(queue_ptr, block_ptr);
         }
-        rx.recv_timeout(Duration::from_millis(250)).unwrap_or(false)
+        rx.recv_timeout(Duration::from_millis(250)).ok()
     }
 
     fn now_playing_pid(&self) -> Option<i32> {
@@ -282,5 +340,56 @@ impl MediaRemote {
 
     fn send_command(&self, command: u32) -> bool {
         unsafe { (self.send_command)(command, std::ptr::null()) != 0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scriptable_app_resume_requires_same_pid_and_confirmed_paused_state() {
+        assert!(should_resume_scriptable_app(
+            &[101],
+            &[101],
+            PlayerState::Paused
+        ));
+        // Restarted app with a new PID must not be resumed.
+        assert!(!should_resume_scriptable_app(
+            &[101],
+            &[202],
+            PlayerState::Paused
+        ));
+        // Stopped, Playing, or Unknown (query error) must not be resumed.
+        assert!(!should_resume_scriptable_app(
+            &[101],
+            &[101],
+            PlayerState::Stopped
+        ));
+        assert!(!should_resume_scriptable_app(
+            &[101],
+            &[101],
+            PlayerState::Playing
+        ));
+        assert!(!should_resume_scriptable_app(
+            &[101],
+            &[101],
+            PlayerState::Unknown
+        ));
+    }
+
+    #[test]
+    fn media_remote_resume_requires_exact_live_pid_and_confirmed_paused_state() {
+        assert!(should_resume_media_remote(500, true, Some(500), Some(false)));
+        // Unknown playback state (timeout/error) must never send Play.
+        assert!(!should_resume_media_remote(500, true, Some(500), None));
+        // Already resumed by user.
+        assert!(!should_resume_media_remote(500, true, Some(500), Some(true)));
+        // Different or missing Now Playing PID.
+        assert!(!should_resume_media_remote(500, true, Some(501), Some(false)));
+        assert!(!should_resume_media_remote(500, true, None, Some(false)));
+        // Original process exited or invalid PID.
+        assert!(!should_resume_media_remote(500, false, Some(500), Some(false)));
+        assert!(!should_resume_media_remote(-1, true, Some(-1), Some(false)));
     }
 }

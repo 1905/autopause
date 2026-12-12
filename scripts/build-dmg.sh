@@ -3,6 +3,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n 1)"
+if [[ -z "${VERSION}" ]]; then
+    echo "error: failed to read version from Cargo.toml" >&2
+    exit 1
+fi
 APP_NAME="Autopause.app"
 VOL_NAME="Autopause"
 OUT_DIR="${ROOT_DIR}/dist"
@@ -13,6 +17,19 @@ DMG_FINAL="${OUT_DIR}/Autopause-${VERSION}.dmg"
 if [[ "${1:-}" != "--skip-build" || ! -d "${APP_DIR}" ]]; then
     "${ROOT_DIR}/scripts/bundle-app.sh"
 fi
+
+# Always validate the bundle (especially when --skip-build is used) so we never package
+# a stale version, missing executable, or broken signature.
+if [[ ! -x "${APP_DIR}/Contents/MacOS/autopause" ]]; then
+    echo "error: bundle executable missing at ${APP_DIR}/Contents/MacOS/autopause" >&2
+    exit 1
+fi
+BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${APP_DIR}/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "${BUNDLE_VERSION}" != "${VERSION}" ]]; then
+    echo "error: bundle version (${BUNDLE_VERSION:-unknown}) does not match Cargo.toml (${VERSION}); re-run without --skip-build" >&2
+    exit 1
+fi
+codesign --verify --strict "${APP_DIR}"
 
 TMP_DIR="$(mktemp -d)"
 MOUNT_POINT=""
@@ -108,6 +125,19 @@ MOUNT_POINT=""
 rm -f "${DMG_FINAL}"
 echo "Compressing final DMG to ${DMG_FINAL}..."
 hdiutil convert "${RW_DMG}" -format UDZO -imagekey zlib-level=9 -o "${DMG_FINAL}" >/dev/null
+
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    echo "Signing DMG with ${CODESIGN_IDENTITY}..."
+    codesign --force --timestamp --sign "${CODESIGN_IDENTITY}" "${DMG_FINAL}"
+fi
+
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    echo "Submitting ${DMG_FINAL} for Apple notarization (profile: ${NOTARY_PROFILE})..."
+    xcrun notarytool submit "${DMG_FINAL}" --keychain-profile "${NOTARY_PROFILE}" --wait
+    xcrun stapler staple "${DMG_FINAL}"
+    xcrun stapler validate "${DMG_FINAL}"
+    spctl -a -vv "${APP_DIR}"
+fi
 
 echo "Verifying DMG integrity..."
 hdiutil verify "${DMG_FINAL}" >/dev/null

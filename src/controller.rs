@@ -1,17 +1,19 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::config::{ActionMode, AppConfig, AppFilterMode, KnownApp};
 use crate::launch_agent::{is_launch_at_login_enabled, refresh_if_enabled, set_launch_at_login};
 use crate::media::MediaController;
 use crate::mic_monitor::{
-    MicActivity, MicSnapshot, default_output_device_name, poll_mic_activity,
+    CoreAudioRestartWatcher, MicActivity, MicObservation, MicSnapshot, default_output_device_name,
+    poll_mic_activity,
 };
 use crate::volume::VolumeController;
 
@@ -20,6 +22,12 @@ pub const BLIP_DEBOUNCE_MS: u64 = 50;
 
 /// Background polling interval for CoreAudio process input state.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Debounce delay for slider-drag config writes (committed immediately on release, popover close, or quit).
+const CONFIG_DEBOUNCE_DELAY: Duration = Duration::from_millis(300);
+
+/// Maximum consecutive unavailable CoreAudio polls (~3 s) before bounded fallback recovery.
+const MAX_UNAVAILABLE_HOLD_POLLS: u32 = 60;
 
 /// High-level phase reported to the status bar icon and GPUI popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,8 +345,129 @@ pub struct UiSnapshot {
 
 type ChangeListener = Arc<dyn Fn(&UiSnapshot) + Send + Sync>;
 
+struct ConfigSaveState {
+    latest_rev: u64,
+    pending: Option<(u64, AppConfig)>,
+    not_before: Option<Instant>,
+    shutdown: bool,
+}
+
+/// Serializes all `config.json` writes onto a single worker thread with monotonic revision
+/// ordering, preventing concurrent temp-file races, JSON corruption, and stale-write rollbacks.
+struct ConfigSaver {
+    state: Arc<(Mutex<ConfigSaveState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ConfigSaver {
+    fn start(target_path: Option<PathBuf>) -> Self {
+        let state = Arc::new((
+            Mutex::new(ConfigSaveState {
+                latest_rev: 0,
+                pending: None,
+                not_before: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let worker_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("autopause-config-saver".to_string())
+            .spawn(move || Self::worker_loop(worker_state, target_path))
+            .expect("failed to spawn autopause config-saver thread");
+
+        Self {
+            state,
+            worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Enqueues a configuration revision for serialized disk persistence.
+    /// Older revisions (`rev <= latest_rev`) are rejected so stale snapshots can never revert newer edits.
+    fn schedule(&self, rev: u64, config: AppConfig, delay: Duration) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock();
+        if rev <= guard.latest_rev {
+            return;
+        }
+        guard.latest_rev = rev;
+        guard.pending = Some((rev, config));
+        let deadline = Instant::now() + delay;
+        guard.not_before = Some(match guard.not_before {
+            Some(existing) if delay.is_zero() => existing.min(deadline),
+            _ => deadline,
+        });
+        cvar.notify_one();
+    }
+
+    /// Forces any debounced configuration edit (e.g. an interrupted slider drag) to write immediately.
+    fn flush(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock();
+        if guard.pending.is_some() {
+            guard.not_before = Some(Instant::now());
+            cvar.notify_one();
+        }
+    }
+
+    /// Flushes any pending configuration write and joins the persistence thread cleanly.
+    fn flush_and_shutdown(&self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock();
+            guard.shutdown = true;
+            if guard.pending.is_some() {
+                guard.not_before = Some(Instant::now());
+            }
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn worker_loop(
+        state: Arc<(Mutex<ConfigSaveState>, Condvar)>,
+        target_path: Option<PathBuf>,
+    ) {
+        let (lock, cvar) = &*state;
+        loop {
+            let to_write = {
+                let mut guard = lock.lock();
+                loop {
+                    if let Some((_rev, _)) = &guard.pending {
+                        let now = Instant::now();
+                        if let Some(deadline) = guard.not_before {
+                            if !guard.shutdown && deadline > now {
+                                let _ = cvar.wait_until(&mut guard, deadline);
+                                continue;
+                            }
+                        }
+                        guard.not_before = None;
+                        break guard.pending.take().map(|(_, cfg)| cfg);
+                    }
+                    if guard.shutdown {
+                        return;
+                    }
+                    cvar.wait(&mut guard);
+                }
+            };
+
+            if let Some(cfg) = to_write {
+                if let Some(ref path) = target_path {
+                    let _ = cfg.save_to_path(path);
+                } else {
+                    cfg.save();
+                }
+            }
+        }
+    }
+}
+
 struct Inner {
     seq: u64,
+    config_rev: u64,
     config: AppConfig,
     machine: StateMachine,
     last_mic: MicSnapshot,
@@ -360,6 +489,11 @@ impl Inner {
         }
     }
 
+    fn next_config_rev(&mut self) -> u64 {
+        self.config_rev = self.config_rev.wrapping_add(1).max(1);
+        self.config_rev
+    }
+
     fn next_snapshot(&mut self, now: Instant) -> UiSnapshot {
         self.seq = self.seq.wrapping_add(1);
         build_snapshot(self, now)
@@ -372,6 +506,8 @@ pub struct AutopauseService {
     inner: Arc<Mutex<Inner>>,
     volume: Arc<VolumeController>,
     media: Arc<MediaController>,
+    config_saver: ConfigSaver,
+    restart_watcher: CoreAudioRestartWatcher,
     stop_flag: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
     cmd_worker: Mutex<Option<JoinHandle<()>>>,
@@ -381,20 +517,29 @@ impl AutopauseService {
     pub fn start() -> Arc<Self> {
         refresh_if_enabled();
         let config = AppConfig::load();
+        let restart_watcher = CoreAudioRestartWatcher::register();
         let volume = Arc::new(VolumeController::new());
         volume.sample_idle_volume();
         let output_volume_pct = volume.current_output_volume().map(to_pct);
         let output_device_name =
             default_output_device_name().unwrap_or_else(|| "System Output".to_string());
         let launch_at_login = is_launch_at_login_enabled();
+        let initial_per_process = match poll_mic_activity() {
+            MicObservation::Available(snap) => snap.per_process,
+            MicObservation::Unavailable { per_process } => per_process,
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>();
 
         let inner = Arc::new(Mutex::new(Inner {
             seq: 1,
+            config_rev: 0,
             config,
             machine: StateMachine::new(Duration::from_millis(BLIP_DEBOUNCE_MS)),
-            last_mic: MicSnapshot::default(),
+            last_mic: MicSnapshot {
+                per_process: initial_per_process,
+                active_apps: Vec::new(),
+            },
             output_device_name,
             output_volume_pct,
             held_volume_pct: None,
@@ -407,6 +552,8 @@ impl AutopauseService {
             inner,
             volume,
             media: Arc::new(MediaController::new()),
+            config_saver: ConfigSaver::start(None),
+            restart_watcher,
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             cmd_worker: Mutex::new(None),
@@ -494,7 +641,13 @@ impl AutopauseService {
         self.set_launch_at_login(!current);
     }
 
-    /// Stops background monitoring and synchronously restores any ducked/paused audio.
+    /// Flushes any debounced configuration edits (e.g. a slider drag interrupted by Escape/blur).
+    pub fn flush_config(&self) {
+        self.config_saver.flush();
+    }
+
+    /// Stops background monitoring, drains all media/volume restorations unconditionally,
+    /// and flushes any pending configuration writes before exit.
     pub fn shutdown_and_restore(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.worker.lock().take() {
@@ -512,9 +665,11 @@ impl AutopauseService {
         if let Some(cmd) = cmd {
             self.execute_command(cmd);
         }
-        if self.volume.is_ducking() {
-            self.volume.restore_immediate();
-        }
+        // Always consume backend ownership records independently of state-machine state,
+        // because a queued Restore could have been dropped when `stop_flag` was set.
+        self.media.resume_paused();
+        self.volume.restore_immediate();
+        self.config_saver.flush_and_shutdown();
     }
 
     fn mutate_config(&self, f: impl FnOnce(&mut AppConfig)) {
@@ -522,7 +677,7 @@ impl AutopauseService {
     }
 
     fn mutate_config_opts(&self, persist: bool, f: impl FnOnce(&mut AppConfig)) {
-        let (config_to_save, snapshot) = {
+        let (rev, cfg_clone, snapshot) = {
             let mut guard = self.inner.lock();
             f(&mut guard.config);
             guard.config.clamp();
@@ -533,14 +688,19 @@ impl AutopauseService {
             let cmds = guard.machine.tick(now, trigger.as_deref(), &cfg_clone);
             guard.enqueue_commands(&cmds);
 
+            let rev = guard.next_config_rev();
             let snapshot = guard.next_snapshot(now);
-            (persist.then_some(cfg_clone), snapshot)
+            (rev, cfg_clone, snapshot)
         };
 
-        // Persist config outside the lock so disk I/O never stalls background or UI locks.
-        if let Some(cfg) = config_to_save {
-            cfg.save();
-        }
+        // Always enqueue onto the serialized config-saver worker (debounced while dragging sliders,
+        // immediate on release or toggle) so no edit is ever lost or raced.
+        let delay = if persist {
+            Duration::ZERO
+        } else {
+            CONFIG_DEBOUNCE_DELAY
+        };
+        self.config_saver.schedule(rev, cfg_clone, delay);
         self.notify_listeners(&snapshot);
     }
 
@@ -572,14 +732,28 @@ impl AutopauseService {
         let mut last_vol_sample = Instant::now()
             .checked_sub(Duration::from_secs(5))
             .unwrap_or_else(Instant::now);
+        let mut last_restart_gen = self.restart_watcher.generation();
+        let mut consecutive_unavailable: u32 = 0;
+        let mut prev_active_bundle_ids: BTreeSet<String> = BTreeSet::new();
         let mut prev_snapshot: Option<UiSnapshot> = None;
 
         while !self.stop_flag.load(Ordering::Relaxed) {
             let now = Instant::now();
-            let mic = poll_mic_activity();
 
-            let refreshed_output = if now.saturating_duration_since(last_device_refresh)
-                >= Duration::from_millis(1200)
+            // Detect `coreaudiod` restarts and invalidate stale cached device/volume state.
+            let restart_gen = self.restart_watcher.generation();
+            let coreaudio_restarted = restart_gen != last_restart_gen;
+            if coreaudio_restarted {
+                last_restart_gen = restart_gen;
+                log::info!("CoreAudio service restarted; refreshing cached device state");
+                self.volume.on_coreaudio_restarted();
+            }
+
+            let observation = poll_mic_activity();
+
+            let refreshed_output = if coreaudio_restarted
+                || now.saturating_duration_since(last_device_refresh)
+                    >= Duration::from_millis(1200)
             {
                 last_device_refresh = now;
                 default_output_device_name()
@@ -587,7 +761,8 @@ impl AutopauseService {
                 None
             };
 
-            let should_read_volume = self.volume.is_ducking()
+            let should_read_volume = coreaudio_restarted
+                || self.volume.is_ducking()
                 || now.saturating_duration_since(last_vol_sample) >= Duration::from_millis(250);
             let sampled_vol_pct = if should_read_volume {
                 self.volume.current_output_volume().map(to_pct)
@@ -606,38 +781,89 @@ impl AutopauseService {
                 }
                 guard.held_volume_pct = held_vol_pct;
 
-                let mut config_dirty = false;
-                if mic.per_process {
-                    for app in &mic.active_apps {
-                        if guard
-                            .config
-                            .remember_app(&app.bundle_id, &app.display_name)
-                        {
-                            config_dirty = true;
+                let mut config_to_save: Option<(u64, AppConfig)> = None;
+
+                match observation {
+                    MicObservation::Available(mic) => {
+                        consecutive_unavailable = 0;
+                        if mic.per_process {
+                            let before_known = guard.config.known_apps.clone();
+                            let current_active_ids: BTreeSet<String> = mic
+                                .active_apps
+                                .iter()
+                                .map(|app| app.bundle_id.clone())
+                                .collect();
+                            for app in &mic.active_apps {
+                                // Only update LRU recency on newly activated apps, newly discovered
+                                // apps, or display-name updates so simultaneous mic apps never churn
+                                // `known_apps` and trigger continuous disk writes.
+                                let newly_active = !prev_active_bundle_ids.contains(&app.bundle_id);
+                                let existing = guard
+                                    .config
+                                    .known_apps
+                                    .iter()
+                                    .find(|k| k.bundle_id == app.bundle_id);
+                                let needs_update = newly_active
+                                    || existing.is_none()
+                                    || (!app.display_name.is_empty()
+                                        && existing
+                                            .is_some_and(|k| k.display_name != app.display_name));
+                                if needs_update {
+                                    guard
+                                        .config
+                                        .remember_app(&app.bundle_id, &app.display_name);
+                                }
+                            }
+                            prev_active_bundle_ids = current_active_ids;
+                            if guard.config.known_apps != before_known {
+                                let rev = guard.next_config_rev();
+                                config_to_save = Some((rev, guard.config.clone()));
+                            }
+                        } else {
+                            prev_active_bundle_ids.clear();
+                        }
+
+                        guard.last_mic = mic;
+                        let trigger = matching_trigger_app(&guard.last_mic, &guard.config);
+                        let cfg_clone = guard.config.clone();
+                        let cmds = guard.machine.tick(now, trigger.as_deref(), &cfg_clone);
+                        guard.enqueue_commands(&cmds);
+                    }
+                    MicObservation::Unavailable { per_process } => {
+                        guard.last_mic.per_process = per_process;
+                        consecutive_unavailable = consecutive_unavailable.saturating_add(1);
+                        if consecutive_unavailable == 1 {
+                            log::warn!(
+                                "CoreAudio microphone query transiently unavailable; holding state"
+                            );
+                        }
+                        if consecutive_unavailable >= MAX_UNAVAILABLE_HOLD_POLLS {
+                            // Bounded recovery after sustained CoreAudio outage (~3 s) so audio
+                            // is never stuck muted indefinitely.
+                            guard.last_mic.active_apps.clear();
+                            prev_active_bundle_ids.clear();
+                            let cfg_clone = guard.config.clone();
+                            let cmds = guard.machine.tick(now, None, &cfg_clone);
+                            guard.enqueue_commands(&cmds);
                         }
                     }
                 }
-                let config_to_save = config_dirty.then(|| guard.config.clone());
-
-                guard.last_mic = mic;
-                let trigger = matching_trigger_app(&guard.last_mic, &guard.config);
-                let cfg_clone = guard.config.clone();
-                let cmds = guard.machine.tick(now, trigger.as_deref(), &cfg_clone);
-                guard.enqueue_commands(&cmds);
 
                 let is_idle = guard.machine.is_idle();
                 let snapshot = guard.next_snapshot(now);
                 (is_idle, config_to_save, snapshot)
             };
 
-            // Run disk persistence & idle volume sampling strictly OUTSIDE `self.inner.lock()`.
-            if let Some(cfg) = config_to_save {
-                cfg.save();
+            // Schedule serialized disk persistence & perform CoreAudio idle sampling/retries
+            // strictly OUTSIDE `self.inner.lock()`.
+            if let Some((rev, cfg)) = config_to_save {
+                self.config_saver.schedule(rev, cfg, Duration::ZERO);
             }
             if should_sample_idle
-                && now.saturating_duration_since(last_vol_sample) >= Duration::from_millis(250)
+                && now.saturating_duration_since(last_vol_sample) >= Duration::from_millis(150)
             {
                 last_vol_sample = now;
+                self.volume.retry_pending_restores();
                 self.volume.sample_idle_volume();
             } else if should_read_volume && !should_sample_idle {
                 last_vol_sample = now;
@@ -661,7 +887,9 @@ impl AutopauseService {
             BackendCommand::Duck {
                 mode: ActionMode::Mute,
                 fade_ms,
-            } => self.volume.duck(fade_ms),
+            } => {
+                let _ = self.volume.duck(fade_ms);
+            }
             BackendCommand::Duck {
                 mode: ActionMode::Pause,
                 ..
@@ -706,10 +934,15 @@ fn to_pct(vol: f32) -> u8 {
 
 fn matching_trigger_app(mic: &MicSnapshot, config: &AppConfig) -> Option<String> {
     if !mic.per_process {
-        return mic
-            .active_apps
-            .first()
-            .map(|app| app.display_name.clone());
+        return match config.app_filter {
+            AppFilterMode::AnyApp => mic
+                .active_apps
+                .first()
+                .map(|app| app.display_name.clone()),
+            // Preserve the user's OnlySelected policy when per-process app identity is unavailable
+            // instead of silently falling back to AnyApp behavior.
+            AppFilterMode::OnlySelected => None,
+        };
     }
     mic.active_apps
         .iter()
@@ -966,5 +1199,55 @@ mod tests {
             }]
         );
         assert!(sm.is_idle());
+    }
+
+    #[test]
+    fn losing_per_process_api_never_bypasses_only_selected_filter() {
+        let mic = MicSnapshot {
+            per_process: false,
+            active_apps: vec![MicActivity {
+                bundle_id: "device:42".to_string(),
+                display_name: String::new(),
+                pid: 0,
+            }],
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.app_filter = AppFilterMode::AnyApp;
+        assert_eq!(matching_trigger_app(&mic, &cfg), Some(String::new()));
+
+        cfg.app_filter = AppFilterMode::OnlySelected;
+        cfg.toggle_selected_app("com.openai.chat");
+        assert_eq!(matching_trigger_app(&mic, &cfg), None);
+    }
+
+    #[test]
+    fn config_saver_rejects_stale_revisions_and_flushes_debounced_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "autopause-saver-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let saver = ConfigSaver::start(Some(path.clone()));
+
+        let mut newer = AppConfig::default();
+        newer.fade_ms = 750;
+        let mut stale = AppConfig::default();
+        stale.fade_ms = 100;
+
+        // Schedule newer revision with a long debounce, then attempt a stale revision immediately.
+        saver.schedule(2, newer.clone(), Duration::from_secs(10));
+        saver.schedule(1, stale, Duration::ZERO);
+
+        // Flush and shut down must commit revision 2 (750 ms), never stale revision 1 (100 ms).
+        saver.flush_and_shutdown();
+
+        let raw = std::fs::read_to_string(&path).expect("config.json should be written on flush");
+        let loaded: AppConfig = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(loaded.fade_ms, 750);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

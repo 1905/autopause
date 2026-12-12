@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// How Autopause handles playback while the microphone is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,24 +119,41 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return;
         };
+        let _ = self.save_to_path(&path);
+    }
+
+    /// Atomically writes configuration JSON to `path` using a unique temporary file in the same
+    /// directory so concurrent or crashed writes can never leave truncated/corrupt JSON behind.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            if let Err(err) = fs::create_dir_all(parent) {
-                log::warn!("Failed to create config dir {}: {err}", parent.display());
-                return;
-            }
+            fs::create_dir_all(parent).map_err(|err| {
+                let msg = format!("Failed to create config dir {}: {err}", parent.display());
+                log::warn!("{msg}");
+                msg
+            })?;
         }
-        let Ok(json) = serde_json::to_string_pretty(self) else {
-            return;
-        };
-        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|err| format!("Failed to serialize config: {err}"))?;
+        let pid = std::process::id();
+        let seq = TMP_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.json");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
         if let Err(err) = fs::write(&tmp, json) {
-            log::warn!("Failed to write temp config {}: {err}", tmp.display());
-            return;
-        }
-        if let Err(err) = fs::rename(&tmp, &path) {
-            log::warn!("Failed to commit config {}: {err}", path.display());
+            let msg = format!("Failed to write temp config {}: {err}", tmp.display());
+            log::warn!("{msg}");
             let _ = fs::remove_file(&tmp);
+            return Err(msg);
         }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let msg = format!("Failed to commit config {}: {err}", path.display());
+            log::warn!("{msg}");
+            let _ = fs::remove_file(&tmp);
+            return Err(msg);
+        }
+        Ok(())
     }
 
     pub fn clamp(&mut self) {
@@ -257,5 +277,43 @@ mod tests {
                 .iter()
                 .any(|app| app.bundle_id == "com.bytedance.inputmethod.doubaoime")
         );
+    }
+
+    #[test]
+    fn save_to_path_writes_valid_json_atomically_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!(
+            "autopause-cfg-test-{}-{}",
+            std::process::id(),
+            TMP_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.json");
+
+        std::thread::scope(|s| {
+            for i in 0..8u32 {
+                let path = path.clone();
+                s.spawn(move || {
+                    for step in 0..15u32 {
+                        let mut cfg = AppConfig::default();
+                        cfg.fade_ms = (i * 100 + step * 10).min(AppConfig::MAX_FADE_MS);
+                        cfg.save_to_path(&path).expect("atomic save must succeed");
+                    }
+                });
+            }
+        });
+
+        let raw = fs::read_to_string(&path).expect("config file should exist");
+        let parsed: AppConfig =
+            serde_json::from_str(&raw).expect("final config file must be valid JSON");
+        assert!(parsed.fade_ms <= AppConfig::MAX_FADE_MS);
+
+        // No leftover temp files.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

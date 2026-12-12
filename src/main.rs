@@ -285,8 +285,12 @@ fn toggle_popover(anchor: Option<StatusItemAnchor>, cx: &mut App) {
 }
 
 fn close_popover(cx: &mut App) -> bool {
-    let existing = cx.global_mut::<AppRuntime>().popover.take();
+    let (service, existing) = {
+        let runtime = cx.global_mut::<AppRuntime>();
+        (Arc::clone(&runtime.service), runtime.popover.take())
+    };
     if let Some((handle, _)) = existing {
+        service.flush_config();
         return handle
             .update(cx, |_, window, _| {
                 window.remove_window();

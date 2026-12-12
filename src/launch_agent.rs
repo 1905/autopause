@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const AGENT_LABEL: &str = "com.local.autopause";
 const INSTALLED_APP_EXE: &str = "/Applications/Autopause.app/Contents/MacOS/autopause";
+static PLIST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the user LaunchAgent plist path (`~/Library/LaunchAgents/com.local.autopause.plist`).
 pub fn plist_path() -> Option<PathBuf> {
@@ -28,8 +30,11 @@ pub fn is_launch_at_login_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// If Launch at Login is enabled and the app was moved (e.g. into `/Applications`),
-/// refreshes the LaunchAgent plist to point to the current non-ephemeral executable.
+/// If Launch at Login is enabled and the previously recorded executable is missing or ephemeral,
+/// refreshes the LaunchAgent plist when running from a real `.app` bundle.
+///
+/// Preserves any existing valid target so launching a development binary (`target/debug` or
+/// `target/release`) never hijacks an installed `/Applications/Autopause.app` LaunchAgent.
 pub fn refresh_if_enabled() {
     let Some(path) = plist_path() else {
         return;
@@ -43,16 +48,34 @@ pub fn refresh_if_enabled() {
     let Some(exe_str) = exe.to_str() else {
         return;
     };
-    if is_ephemeral_launch_path(exe_str) {
-        return;
-    }
     let current_target = fs::read_to_string(&path)
         .ok()
         .and_then(|xml| extract_program_path(&xml));
-    if current_target.as_deref() != Some(exe_str) {
+    let existing_exists = current_target
+        .as_deref()
+        .map(|prev| Path::new(prev).exists())
+        .unwrap_or(false);
+
+    if should_refresh_target(current_target.as_deref(), existing_exists, exe_str) {
         if let Err(err) = write_plist(&path, exe_str) {
             log::warn!("Failed to refresh LaunchAgent path: {err}");
         }
+    }
+}
+
+fn should_refresh_target(
+    existing_target: Option<&str>,
+    existing_target_exists: bool,
+    current_exe: &str,
+) -> bool {
+    if !is_app_bundle_executable(current_exe) {
+        return false;
+    }
+    match existing_target {
+        None => true,
+        Some(prev) if prev == current_exe => false,
+        Some(prev) if is_ephemeral_launch_path(prev) => true,
+        Some(_) => !existing_target_exists,
     }
 }
 
@@ -98,7 +121,11 @@ fn write_plist(path: &Path, executable_path: &str) -> Result<(), String> {
     }
 
     let xml = render_launch_agent_plist(executable_path);
-    let tmp = path.with_extension("plist.tmp");
+    let seq = PLIST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{AGENT_LABEL}.plist.tmp.{}.{seq}",
+        std::process::id()
+    ));
     fs::write(&tmp, xml).map_err(|e| format!("Failed to write LaunchAgent plist: {e}"))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -109,6 +136,10 @@ fn write_plist(path: &Path, executable_path: &str) -> Result<(), String> {
 
 fn is_ephemeral_launch_path(path: &str) -> bool {
     path.starts_with("/Volumes/") || path.contains("/AppTranslocation/")
+}
+
+fn is_app_bundle_executable(path: &str) -> bool {
+    !is_ephemeral_launch_path(path) && path.contains(".app/Contents/MacOS/")
 }
 
 fn extract_program_path(xml: &str) -> Option<String> {
@@ -190,5 +221,29 @@ mod tests {
         assert!(!is_ephemeral_launch_path(
             "/Applications/Autopause.app/Contents/MacOS/autopause"
         ));
+    }
+
+    #[test]
+    fn refresh_preserves_installed_app_against_dev_binaries() {
+        let installed = "/Applications/Autopause.app/Contents/MacOS/autopause";
+        let dev_bin = "/Users/kass/code/autopause/target/debug/autopause";
+        let moved_app = "/Users/kass/Applications/Autopause.app/Contents/MacOS/autopause";
+        let dmg_app = "/Volumes/Autopause/Autopause.app/Contents/MacOS/autopause";
+
+        // Dev binaries never overwrite LaunchAgent, even if previous target is missing.
+        assert!(!should_refresh_target(Some(installed), true, dev_bin));
+        assert!(!should_refresh_target(Some(installed), false, dev_bin));
+
+        // Existing valid installed target is preserved even when launching another bundle.
+        assert!(!should_refresh_target(Some(installed), true, moved_app));
+        assert!(!should_refresh_target(Some(installed), true, installed));
+
+        // Missing or ephemeral previous target refreshes to a real .app bundle.
+        assert!(should_refresh_target(Some(installed), false, moved_app));
+        assert!(should_refresh_target(Some(dmg_app), true, installed));
+        assert!(should_refresh_target(None, false, installed));
+
+        // Ephemeral bundle never refreshes LaunchAgent.
+        assert!(!should_refresh_target(Some(installed), false, dmg_app));
     }
 }

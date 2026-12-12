@@ -56,9 +56,9 @@ Follows macOS Light and Dark appearance automatically.
 
 ### From DMG (recommended)
 
-1. Download **`Autopause-0.1.0.dmg`** from [GitHub Releases](https://github.com/1905/autopause/releases/latest).
+1. Download **`Autopause-0.1.0.dmg`** from [GitHub Releases](https://github.com/1905/autopause/releases/latest) (Apple Silicon / `arm64`, macOS 14.2+).
 2. Open the DMG and drag **Autopause.app** into **Applications**.
-3. Launch **Autopause** from `/Applications`. A microphone icon appears in the macOS menu bar.
+3. On first launch, prebuilt releases are ad-hoc signed (not Apple-notarized), so if macOS Gatekeeper warns that the app is from an unidentified developer, either right-click **Autopause.app** → **Open**, or run `xattr -cr /Applications/Autopause.app` and launch normally. A microphone icon appears in the macOS menu bar.
 4. *(Optional)* Enable **Launch at login** from the popover footer or right-click menu.
 
 <p align="center">
@@ -80,6 +80,11 @@ cargo run --release
 
 # Build styled macOS installer DMG in dist/Autopause-0.1.0.dmg
 ./scripts/build-dmg.sh
+
+# Optional: Developer ID signing + Apple notarization for Gatekeeper-verified distribution
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE="notarytool-profile" \
+  ./scripts/build-dmg.sh
 ```
 
 ---

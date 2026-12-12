@@ -6,6 +6,7 @@ use std::time::Duration;
 use gpui_kit::base::{Spring, spring};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -70,10 +71,16 @@ pub fn estimated_popover_height(snapshot: &UiSnapshot) -> f32 {
     if snapshot.mode == ActionMode::Mute {
         height += ROW_HEIGHT + ROW_GAP;
     }
-    if snapshot.per_process_supported {
+    let show_trigger =
+        snapshot.per_process_supported || snapshot.app_filter == AppFilterMode::OnlySelected;
+    if show_trigger {
         height += ROW_HEIGHT + ROW_GAP;
         if snapshot.app_filter == AppFilterMode::OnlySelected {
-            let rows = visible_apps(snapshot).len().max(2) as f32;
+            let rows = if snapshot.per_process_supported {
+                visible_apps(snapshot).len().clamp(2, MAX_APP_ROWS) as f32
+            } else {
+                2.5
+            };
             height += 8.0 + rows * APP_ROW_HEIGHT;
         }
     }
@@ -308,39 +315,41 @@ fn lit_segments(fraction: f32) -> usize {
     if fraction > 0.0 { segments.max(1) } else { 0 }
 }
 
-/// The apps in the "Only selected" list, most recent first.
+/// All apps shown in the "Only selected" picker, ordered with selected and currently-active
+/// apps first (most recent first), followed by remaining remembered apps (most recent first).
 ///
-/// The list has room for `MAX_APP_ROWS`. Apps that are selected or use the
-/// microphone now get a row before other apps do.
-fn visible_apps(snapshot: &UiSnapshot) -> Vec<&KnownApp> {
-    let is_pinned = |app: &KnownApp| {
-        snapshot.selected_bundle_ids.contains(&app.bundle_id) || is_live(snapshot, &app.bundle_id)
-    };
-    let pinned_total = snapshot
-        .known_apps
-        .iter()
-        .filter(|app| is_pinned(*app))
-        .count();
-    let mut pinned_rows = pinned_total.min(MAX_APP_ROWS);
-    let mut other_rows = MAX_APP_ROWS - pinned_rows;
+/// Selected apps are NEVER omitted; when more than `MAX_APP_ROWS` apps exist, the picker scrolls.
+fn visible_apps(snapshot: &UiSnapshot) -> Vec<KnownApp> {
+    let mut pinned = Vec::new();
+    let mut others = Vec::new();
 
-    snapshot
-        .known_apps
-        .iter()
-        .rev()
-        .filter(|app| {
-            let rows = if is_pinned(*app) {
-                &mut pinned_rows
-            } else {
-                &mut other_rows
-            };
-            if *rows == 0 {
-                return false;
-            }
-            *rows -= 1;
-            true
-        })
-        .collect()
+    for app in snapshot.known_apps.iter().rev() {
+        let is_selected = snapshot.selected_bundle_ids.contains(&app.bundle_id);
+        let live = is_live(snapshot, &app.bundle_id);
+        if is_selected || live {
+            pinned.push(app.clone());
+        } else {
+            others.push(app.clone());
+        }
+    }
+
+    // Defensive: ensure every selected bundle ID is reachable even if missing from `known_apps`.
+    for bundle_id in &snapshot.selected_bundle_ids {
+        if !pinned.iter().any(|app| &app.bundle_id == bundle_id) {
+            pinned.push(KnownApp {
+                bundle_id: bundle_id.clone(),
+                display_name: bundle_id
+                    .rsplit('.')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(bundle_id)
+                    .to_string(),
+            });
+        }
+    }
+
+    pinned.extend(others);
+    pinned
 }
 
 fn is_live(snapshot: &UiSnapshot, bundle_id: &str) -> bool {
@@ -471,11 +480,12 @@ impl AutopausePopover {
             }),
         ];
 
-        // Close when the user clicks outside the popover.
+        // Close when the user clicks outside the popover, flushing any in-progress slider drag.
         if let Some(on_blur_dismiss) = on_blur_dismiss {
             subscriptions.push(
-                cx.observe_window_activation(window, move |_this, window, cx| {
+                cx.observe_window_activation(window, move |this, window, cx| {
                     if !window.is_window_active() {
+                        this.commit_pending_sliders();
                         let closing = window.window_handle();
                         window.remove_window();
                         on_blur_dismiss(closing, cx);
@@ -556,6 +566,17 @@ impl AutopausePopover {
         }
         self.track_held_volume();
         cx.notify();
+    }
+
+    /// Flushes any debounced slider changes immediately when the popover closes mid-drag.
+    fn commit_pending_sliders(&mut self) {
+        if self.fade_dragging || self.restore_dragging {
+            self.fade_dragging = false;
+            self.restore_dragging = false;
+            if let PopoverBackend::Service(service) = &self.backend {
+                service.flush_config();
+            }
+        }
     }
 
     /// Uses the service's authoritative pre-duck volume when available, and remembers the
@@ -852,6 +873,21 @@ impl AutopausePopover {
     fn render_app_list(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let list = v_flex().w_full().pl(px(LABEL_COLUMN)).pt(px(2.0));
 
+        if !self.snapshot.per_process_supported {
+            return list
+                .child(
+                    div()
+                        .py(px(4.0))
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(palette.ink_muted)
+                        .child(
+                            "Per-app filtering is unavailable without macOS 14.2+ process info. Switch to Any app to monitor microphones.",
+                        ),
+                )
+                .into_any_element();
+        }
+
         let apps = visible_apps(&self.snapshot);
         if apps.is_empty() {
             return list
@@ -866,6 +902,7 @@ impl AutopausePopover {
                 .into_any_element();
         }
 
+        let needs_scroll = apps.len() > MAX_APP_ROWS;
         let rows: Vec<AnyElement> = apps
             .into_iter()
             .map(|app| {
@@ -908,7 +945,20 @@ impl AutopausePopover {
             })
             .collect();
 
-        list.children(rows).into_any_element()
+        if needs_scroll {
+            list.child(
+                v_flex()
+                    .id("autopause-app-list-scroll")
+                    .w_full()
+                    .max_h(px(MAX_APP_ROWS as f32 * APP_ROW_HEIGHT))
+                    .pr(px(6.0))
+                    .children(rows)
+                    .overflow_y_scrollbar(),
+            )
+            .into_any_element()
+        } else {
+            list.children(rows).into_any_element()
+        }
     }
 
     fn render_footer(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -958,8 +1008,9 @@ impl Render for AutopausePopover {
         let requested_height = Rc::clone(&self.requested_height);
 
         let show_fade = self.snapshot.mode == ActionMode::Mute;
-        let show_trigger = self.snapshot.per_process_supported;
-        let show_apps = show_trigger && self.snapshot.app_filter == AppFilterMode::OnlySelected;
+        let show_trigger = self.snapshot.per_process_supported
+            || self.snapshot.app_filter == AppFilterMode::OnlySelected;
+        let show_apps = self.snapshot.app_filter == AppFilterMode::OnlySelected;
 
         let controls = v_flex()
             .w_full()
@@ -992,13 +1043,14 @@ impl Render for AutopausePopover {
         v_flex()
             .id("autopause-popover")
             .track_focus(&self.focus_handle)
-            .on_key_down(move |event, window, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
+                    this.commit_pending_sliders();
                     let closing = window.window_handle();
                     window.remove_window();
                     on_escape_close(closing, cx);
                 }
-            })
+            }))
             .relative()
             .w_full()
             .px(px(PANEL_PADDING_X))
@@ -1191,38 +1243,40 @@ mod tests {
     }
 
     #[test]
-    fn app_list_is_most_recent_first_and_capped() {
+    fn app_list_preserves_all_selected_and_remembered_apps_for_scrolling() {
         let mut snap = snapshot();
         snap.known_apps = (0..10).map(known_app).collect();
-        let names: Vec<&str> = visible_apps(&snap)
-            .iter()
-            .map(|app| app.bundle_id.as_str())
-            .collect();
-        assert_eq!(names.len(), MAX_APP_ROWS);
+        // Select 6 older apps and make a 7th live — none should ever be hidden/dropped.
+        for i in 0..MAX_APP_ROWS {
+            snap.selected_bundle_ids.insert(format!("app.{i}"));
+        }
+        snap.active_mic_apps = vec![MicActivity {
+            bundle_id: "app.9".to_string(),
+            display_name: "App 9".to_string(),
+            pid: 1,
+        }];
+        let list = visible_apps(&snap);
+        let names: Vec<&str> = list.iter().map(|app| app.bundle_id.as_str()).collect();
+        assert_eq!(names.len(), 10);
+        // Live & selected apps appear first (most recent first), followed by remaining apps.
         assert_eq!(
             names,
-            ["app.9", "app.8", "app.7", "app.6", "app.5", "app.4"]
+            [
+                "app.9", "app.5", "app.4", "app.3", "app.2", "app.1", "app.0", "app.8", "app.7",
+                "app.6"
+            ]
         );
     }
 
     #[test]
-    fn app_list_keeps_selected_and_live_apps_visible() {
+    fn app_list_includes_selected_bundle_even_if_missing_from_known_apps() {
         let mut snap = snapshot();
-        snap.known_apps = (0..10).map(known_app).collect();
-        snap.selected_bundle_ids.insert("app.0".to_string());
-        snap.active_mic_apps = vec![MicActivity {
-            bundle_id: "app.2".to_string(),
-            display_name: "App 2".to_string(),
-            pid: 1,
-        }];
-        let names: Vec<&str> = visible_apps(&snap)
-            .iter()
-            .map(|app| app.bundle_id.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            ["app.9", "app.8", "app.7", "app.6", "app.2", "app.0"]
-        );
+        snap.selected_bundle_ids
+            .insert("com.example.custom".to_string());
+        let list = visible_apps(&snap);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].bundle_id, "com.example.custom");
+        assert_eq!(list[0].display_name, "custom");
     }
 
     #[test]

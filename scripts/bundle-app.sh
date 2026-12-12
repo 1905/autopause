@@ -2,14 +2,22 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n 1)"
+if [[ -z "${VERSION}" ]]; then
+    echo "error: failed to read version from Cargo.toml" >&2
+    exit 1
+fi
+BUILD_NUMBER="${AUTOPAUSE_BUILD_NUMBER:-$(git -C "${ROOT_DIR}" rev-list --count HEAD 2>/dev/null || echo 1)}"
+
 APP_NAME="Autopause.app"
 OUT_DIR="${ROOT_DIR}/dist"
 APP_DIR="${OUT_DIR}/${APP_NAME}"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+ENTITLEMENTS_PATH="${ROOT_DIR}/assets/Autopause.entitlements"
 
-export MACOSX_DEPLOYMENT_TARGET="14.0"
+export MACOSX_DEPLOYMENT_TARGET="14.2"
 
-echo "Building release binary (MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
+echo "Building release binary v${VERSION} (build ${BUILD_NUMBER}, MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
 cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml"
 
 BIN_PATH="${TARGET_DIR}/release/autopause"
@@ -52,14 +60,29 @@ cp -X "${ROOT_DIR}/assets/Info.plist" "${APP_DIR}/Contents/Info.plist"
 cp -X "${ICNS_PATH}" "${APP_DIR}/Contents/Resources/AppIcon.icns"
 chmod +x "${APP_DIR}/Contents/MacOS/autopause"
 
+# Keep Info.plist version metadata synchronized with Cargo.toml.
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${APP_DIR}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion ${MACOSX_DEPLOYMENT_TARGET}" "${APP_DIR}/Contents/Info.plist"
+
 # Strip extended attributes/provenance before signing so codesign never rejects detritus.
 xattr -cr "${APP_DIR}"
 
-# Ad-hoc code sign the bundle (without deprecated --deep).
+# Sign with Developer ID + hardened runtime when CODESIGN_IDENTITY is provided;
+# otherwise fall back to ad-hoc signing for local installs.
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - "${APP_DIR}"
+    if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+        echo "Signing ${APP_DIR} with Developer ID (${CODESIGN_IDENTITY}) and hardened runtime..."
+        codesign --force --options runtime --timestamp \
+            --entitlements "${ENTITLEMENTS_PATH}" \
+            --sign "${CODESIGN_IDENTITY}" \
+            "${APP_DIR}"
+    else
+        echo "Ad-hoc signing ${APP_DIR} (set CODESIGN_IDENTITY for Developer ID distribution)..."
+        codesign --force --sign - "${APP_DIR}"
+    fi
     codesign --verify --strict "${APP_DIR}"
 fi
 
-echo "Built ${APP_DIR}"
+echo "Built ${APP_DIR} (v${VERSION}, build ${BUILD_NUMBER})"
 echo "Launch with: open \"${APP_DIR}\""

@@ -2,12 +2,17 @@ use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2_core_audio::{
-    AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectHasProperty,
-    AudioObjectID, AudioObjectPropertyAddress, kAudioDevicePropertyDeviceIsRunningSomewhere,
-    kAudioDevicePropertyStreamConfiguration, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioHardwarePropertyDevices, kAudioHardwarePropertyProcessObjectList,
+    AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
+    AudioObjectHasProperty, AudioObjectID, AudioObjectPropertyAddress,
+    AudioObjectRemovePropertyListener, kAudioDevicePropertyDeviceIsRunningSomewhere,
+    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyServiceRestarted,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
     kAudioProcessPropertyBundleID, kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyPID,
@@ -16,6 +21,72 @@ use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use objc2_core_foundation::{CFRetained, CFString};
 
 const SYSTEM_OBJECT: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
+
+static COREAUDIO_RESTART_GEN: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C-unwind" fn on_coreaudio_service_restarted(
+    _object_id: AudioObjectID,
+    _num_addresses: u32,
+    _addresses: NonNull<AudioObjectPropertyAddress>,
+    _client_data: *mut c_void,
+) -> i32 {
+    COREAUDIO_RESTART_GEN.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+/// Registers a CoreAudio `kAudioHardwarePropertyServiceRestarted` listener on `kAudioObjectSystemObject`
+/// so the service detects `coreaudiod` restarts and invalidates stale cached device state.
+pub struct CoreAudioRestartWatcher {
+    registered: bool,
+}
+
+impl CoreAudioRestartWatcher {
+    pub fn register() -> Self {
+        let address = AudioObjectPropertyAddress {
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let status = unsafe {
+            AudioObjectAddPropertyListener(
+                SYSTEM_OBJECT,
+                NonNull::from(&address),
+                Some(on_coreaudio_service_restarted),
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            log::warn!("Failed to register CoreAudio service-restart listener (status {status})");
+        }
+        Self {
+            registered: status == 0,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        COREAUDIO_RESTART_GEN.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CoreAudioRestartWatcher {
+    fn drop(&mut self) {
+        if self.registered {
+            let address = AudioObjectPropertyAddress {
+                mSelector: kAudioHardwarePropertyServiceRestarted,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain,
+            };
+            let _ = unsafe {
+                AudioObjectRemovePropertyListener(
+                    SYSTEM_OBJECT,
+                    NonNull::from(&address),
+                    Some(on_coreaudio_service_restarted),
+                    std::ptr::null_mut(),
+                )
+            };
+        }
+    }
+}
 
 /// An active microphone consumer detected via CoreAudio without opening any input stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,25 +108,39 @@ pub struct MicSnapshot {
     pub active_apps: Vec<MicActivity>,
 }
 
+/// Observation returned by polling macOS CoreAudio microphone state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicObservation {
+    /// CoreAudio query succeeded (`active_apps` may be empty when no mic is in use).
+    Available(MicSnapshot),
+    /// CoreAudio query failed transiently (e.g. `coreaudiod` restart or property read failure).
+    /// Callers should hold state across brief outages instead of treating errors as mic inactivity.
+    Unavailable { per_process: bool },
+}
+
 /// Queries macOS CoreAudio for active microphone usage without opening an audio input stream.
 ///
 /// Because no audio stream is ever opened:
 /// - macOS does not prompt for Microphone permission.
 /// - Bluetooth headphones (e.g. Sony WH-1000XM4/XM5) stay in high-quality A2DP mode.
-pub fn poll_mic_activity() -> MicSnapshot {
+pub fn poll_mic_activity() -> MicObservation {
     if supports_process_object_list() {
-        let active_apps = query_active_input_processes().unwrap_or_default();
-        return MicSnapshot {
-            per_process: true,
-            active_apps,
+        return match query_active_input_processes() {
+            Some(active_apps) => MicObservation::Available(MicSnapshot {
+                per_process: true,
+                active_apps,
+            }),
+            None => MicObservation::Unavailable { per_process: true },
         };
     }
 
-    // Fallback for macOS < 14.2 where `kAudioHardwarePropertyProcessObjectList` is unavailable.
-    let apps = query_running_input_devices();
-    MicSnapshot {
-        per_process: false,
-        active_apps: apps,
+    // Fallback when `kAudioHardwarePropertyProcessObjectList` is unavailable.
+    match query_running_input_devices() {
+        Some(active_apps) => MicObservation::Available(MicSnapshot {
+            per_process: false,
+            active_apps,
+        }),
+        None => MicObservation::Unavailable { per_process: false },
     }
 }
 
@@ -67,6 +152,61 @@ pub fn default_output_device_name() -> Option<String> {
         kAudioObjectPropertyName,
         kAudioObjectPropertyScopeGlobal,
     )
+}
+
+/// Returns the stable CoreAudio device UID (`kAudioDevicePropertyDeviceUID`) for `device_id`.
+pub fn device_uid(device_id: AudioObjectID) -> Option<String> {
+    get_object_cfstring(
+        device_id,
+        kAudioDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+    )
+    .filter(|uid| !uid.is_empty())
+}
+
+/// Resolves a CoreAudio device UID back to its current `AudioObjectID`, if connected.
+pub fn device_id_for_uid(target_uid: &str) -> Option<AudioObjectID> {
+    let devices = list_audio_devices()?;
+    for device_id in devices {
+        if device_id != 0 && device_uid(device_id).as_deref() == Some(target_uid) {
+            return Some(device_id);
+        }
+    }
+    None
+}
+
+/// Returns true if `device_id` uses Bluetooth or Bluetooth LE transport.
+pub fn is_bluetooth_device(device_id: AudioObjectID) -> bool {
+    matches!(
+        get_u32_property(
+            device_id,
+            kAudioDevicePropertyTransportType,
+            kAudioObjectPropertyScopeGlobal
+        ),
+        Some(t) if t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+    )
+}
+
+/// Returns the current nominal sample rate (Hz) of `device_id` (e.g. 48000.0 for A2DP, 16000.0 for HFP).
+pub fn device_nominal_sample_rate(device_id: AudioObjectID) -> Option<f64> {
+    let address = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyNominalSampleRate,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut rate: f64 = 0.0;
+    let mut size = size_of::<f64>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut rate).cast::<c_void>(),
+        )
+    };
+    (status == 0 && rate > 0.0).then_some(rate)
 }
 
 pub fn get_default_output_device() -> Option<AudioObjectID> {
@@ -167,17 +307,20 @@ fn query_active_input_processes() -> Option<Vec<MicActivity>> {
 
     let self_pid = std::process::id() as i32;
     let mut active = Vec::new();
+    let mut failed_reads = 0usize;
 
     for obj_id in objects {
         if obj_id == 0 {
             continue;
         }
-        let running_input = get_u32_property(
+        let Some(running_input) = get_u32_property(
             obj_id,
             kAudioProcessPropertyIsRunningInput,
             kAudioObjectPropertyScopeGlobal,
-        )
-        .unwrap_or(0);
+        ) else {
+            failed_reads += 1;
+            continue;
+        };
         if running_input == 0 {
             continue;
         }
@@ -218,55 +361,71 @@ fn query_active_input_processes() -> Option<Vec<MicActivity>> {
         }
     }
 
+    // If no active mic process was found and one or more IsRunningInput reads failed,
+    // treat this poll as transiently unavailable rather than confirmed microphone inactivity.
+    if active.is_empty() && failed_reads > 0 {
+        return None;
+    }
+
     Some(active)
 }
 
-/// Fallback detection path (macOS < 14.2): checks `DeviceIsRunningSomewhere` on input-only devices.
-fn query_running_input_devices() -> Vec<MicActivity> {
+fn list_audio_devices() -> Option<Vec<AudioObjectID>> {
     let address = AudioObjectPropertyAddress {
         mSelector: kAudioHardwarePropertyDevices,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain,
     };
 
-    let mut data_size: u32 = 0;
-    let status = unsafe {
-        AudioObjectGetPropertyDataSize(
-            SYSTEM_OBJECT,
-            NonNull::from(&address),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut data_size),
-        )
-    };
-    if status != 0 || data_size == 0 {
-        return Vec::new();
+    for _ in 0..3 {
+        let mut data_size: u32 = 0;
+        let status = unsafe {
+            AudioObjectGetPropertyDataSize(
+                SYSTEM_OBJECT,
+                NonNull::from(&address),
+                0,
+                std::ptr::null(),
+                NonNull::from(&mut data_size),
+            )
+        };
+        if status != 0 {
+            continue;
+        }
+        let count = (data_size as usize) / size_of::<AudioObjectID>();
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let capacity = count + 4;
+        let mut devices = vec![0 as AudioObjectID; capacity];
+        let mut io_size = (capacity * size_of::<AudioObjectID>()) as u32;
+        let ptr = NonNull::new(devices.as_mut_ptr())?;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                SYSTEM_OBJECT,
+                NonNull::from(&address),
+                0,
+                std::ptr::null(),
+                NonNull::from(&mut io_size),
+                ptr.cast::<c_void>(),
+            )
+        };
+        if status == 0 {
+            let actual_count = ((io_size as usize) / size_of::<AudioObjectID>()).min(capacity);
+            devices.truncate(actual_count);
+            return Some(devices);
+        }
     }
 
-    let count = (data_size as usize) / size_of::<AudioObjectID>();
-    let mut devices = vec![0 as AudioObjectID; count];
-    let Some(ptr) = NonNull::new(devices.as_mut_ptr()) else {
-        return Vec::new();
-    };
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            SYSTEM_OBJECT,
-            NonNull::from(&address),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut data_size),
-            ptr.cast::<c_void>(),
-        )
-    };
-    if status != 0 {
-        return Vec::new();
-    }
+    None
+}
 
-    let actual_count = ((data_size as usize) / size_of::<AudioObjectID>()).min(devices.len());
-    devices.truncate(actual_count);
-
+/// Fallback detection path when `kAudioHardwarePropertyProcessObjectList` is unavailable:
+/// checks `DeviceIsRunningSomewhere` on input-only devices.
+fn query_running_input_devices() -> Option<Vec<MicActivity>> {
+    let devices = list_audio_devices()?;
     let default_output = get_default_output_device();
     let mut active = Vec::new();
+    let mut failed_reads = 0usize;
 
     for device_id in devices {
         if device_id == 0 {
@@ -284,12 +443,14 @@ fn query_running_input_devices() -> Vec<MicActivity> {
             continue;
         }
 
-        let running = get_u32_property(
+        let Some(running) = get_u32_property(
             device_id,
             kAudioDevicePropertyDeviceIsRunningSomewhere,
             kAudioObjectPropertyScopeInput,
-        )
-        .unwrap_or(0);
+        ) else {
+            failed_reads += 1;
+            continue;
+        };
         if running != 0 {
             // Device-level fallback cannot identify which application opened the microphone,
             // so leave `display_name` empty ("Muted for mic" / "Paused for mic").
@@ -301,7 +462,11 @@ fn query_running_input_devices() -> Vec<MicActivity> {
         }
     }
 
-    active
+    if active.is_empty() && failed_reads > 0 {
+        return None;
+    }
+
+    Some(active)
 }
 
 fn device_has_channels_in_scope(device_id: AudioObjectID, scope: u32) -> bool {
@@ -543,7 +708,15 @@ mod tests {
 
     #[test]
     fn poll_mic_activity_does_not_panic_on_macos() {
-        let snapshot = poll_mic_activity();
-        assert!(snapshot.per_process);
+        match poll_mic_activity() {
+            MicObservation::Available(snapshot) => assert!(snapshot.per_process),
+            MicObservation::Unavailable { per_process } => assert!(per_process),
+        }
+    }
+
+    #[test]
+    fn restart_watcher_registers_and_drops_cleanly() {
+        let watcher = CoreAudioRestartWatcher::register();
+        let _ = watcher.generation();
     }
 }
